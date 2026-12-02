@@ -572,7 +572,7 @@ async function resolveGpsStop(target) {
     state.selectionMarkers[target]?.remove();
     state.selectionMarkers[target] = new maplibregl.Marker({ color: target === 'start' ? '#08a876' : '#e36a45' })
       .setLngLat([Number(stop.lon), Number(stop.lat)])
-      .setPopup(new maplibregl.Popup({ offset: 16 }).setText(`Nearest stop: ${stop.name}`)).addTo(map);
+      .setPopup(new maplibregl.Popup({ offset: 16, focusAfterOpen: false }).setText(`Nearest stop: ${stop.name}`)).addTo(map);
   }
   $(`#${target}-stop-label`).textContent = `Near ${stop.name} · ${(Number(stop.distance_km) * 1000).toFixed(0)} m`;
   return chosen;
@@ -638,7 +638,7 @@ async function setMapJourneyStop(target, point) {
     if (!stop) throw new Error('No stops found near that map point. Try a nearby road or stop.');
     state.selectionMarkers[target]?.remove();
     state.selectionMarkers[target] = new maplibregl.Marker({ color: target === 'start' ? '#08a876' : '#e36a45' })
-      .setLngLat([Number(stop.lon), Number(stop.lat)]).setPopup(new maplibregl.Popup({ offset: 16 }).setText(stop.name)).addTo(map);
+      .setLngLat([Number(stop.lon), Number(stop.lat)]).setPopup(new maplibregl.Popup({ offset: 16, focusAfterOpen: false }).setText(stop.name)).addTo(map);
     $('#map-pick-feedback').textContent = `${target === 'start' ? 'Start' : 'Destination'} set to ${stop.name} · ${(Number(stop.distance_km)*1000).toFixed(0)} m from your click`;
     chooseStop(stop.stop_id, stop.name);
   } catch (error) {
@@ -871,13 +871,6 @@ async function selectBus(vehicleId, { silent = false } = {}) {
     state.lastBusRefresh = Date.now();
     const result = await api(`/api/buses/${encodeURIComponent(vehicleId)}`);
     const bus = result.vehicle;
-    const explain = result.prediction?.contributions || {};
-    const explanation = Object.entries(explain)
-      .filter(([key, value]) => key !== 'target_ts' && key !== 'horizon_minutes' && Number.isFinite(Number(value)))
-      .sort((a, b) => Math.abs(Number(b[1])) - Math.abs(Number(a[1])))
-      .slice(0, 3)
-      .map(([key, value]) => `<span>${escapeHtml(key.replaceAll('_', ' '))}: ${Number(value) >= 0 ? '+' : ''}${Number(value).toFixed(1)}</span>`)
-      .join('');
     const status = crowd(bus.occ_est_pct).toLowerCase();
     const moving = Number(bus.speed_mps || 0) > 0.5;
     const estimate = result.estimate || {};
@@ -893,7 +886,6 @@ async function selectBus(vehicleId, { silent = false } = {}) {
         ? (Number(estimate.occupancy_pct_low) + Number(estimate.occupancy_pct_high)) / 2
         : Number(bus.occ_est_pct || 0));
     const predPct = pct(predPctVal);
-    const predLabel = result.prediction?.model_version || estimate.basis || 'streaming-trend-v1';
 
     // Determine which panel to populate (admin vs commuter)
     const isAdmin = state.activeView === 'admin';
@@ -925,32 +917,32 @@ async function selectBus(vehicleId, { silent = false } = {}) {
         <div class="capacity-breakdown"><div class="capacity-stat"><small>Seated</small><b>${bus.seated_count || 0}</b></div><div class="capacity-stat"><small>Standing</small><b>${bus.standing_count || 0}</b></div><div class="capacity-stat"><small>Using handholds</small><b>${bus.supported_standing_count || 0}</b></div></div>
         <p class="simulation-note">Synthetic class and capacity assumptions, not official BMTC specifications or onboard sensor readings. ${bus.seat_capacity || 0} seats · ${bus.stand_capacity || 0} standing spaces · ${bus.support_capacity || 0} handhold positions.</p>
         <div class="forecast-box"><span>+5 min occupancy prediction</span><b>${predPct}</b></div>
-        <div class="forecast-range"><span>Trend-based onboard range</span><b>${predictedCount}</b><small>${escapeHtml(estimate.label || 'rough simulated range')}</small></div>
-        ${explanation ? `<p class="forecast-explanation"><b>${escapeHtml(predLabel)}</b> · largest feature contributions ${explanation}</p>` : `<p class="forecast-explanation muted"><b>${escapeHtml(predLabel)}</b> · streaming ML prediction (auto-refreshes every 3s)</p>`}
-        <div class="trend-mini">${(result.trend || []).map((p) => `<i title="${pct(p.occ_mean)}" style="height:${Math.max(7,Math.min(100,Number(p.occ_mean || 0)))}%"></i>`).join('') || '<span class="muted">Trend appears after the first stream windows.</span>'}</div>`;
+        <div class="forecast-range"><span>Trend-based onboard range</span><b>${predictedCount}</b><small>${escapeHtml(estimate.label || 'rough simulated range')}</small></div>`;
     }
 
-    // Interactive Map Popup directly above the bus marker
+    // Interactive Map Popup directly above the bus marker (focusAfterOpen: false prevents viewport scroll jumps)
     const activeMap = isAdmin ? state.maps['admin-map'] : state.maps['commuter-map'];
     const lon = Number(bus.lon);
     const lat = Number(bus.lat);
     if (activeMap && Number.isFinite(lon) && Number.isFinite(lat) && (lon !== 0 || lat !== 0)) {
       if (!state.busPopup) {
-        state.busPopup = new maplibregl.Popup({ offset: 16, closeButton: true, closeOnClick: false });
+        state.busPopup = new maplibregl.Popup({ offset: 16, closeButton: true, closeOnClick: false, focusAfterOpen: false });
       }
-      const popupHtml = `
-        <div style="font-family:'DM Sans',sans-serif;padding:3px 2px;min-width:175px">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:3px">
-            <b style="font-size:12px;color:#1e3a5f">${escapeHtml(bus.vehicle_id)}${bus.advisory_extra ? ' <span style=\"color:#7c3aed\">◇ Extra</span>' : ''}</b>
-            <span class="badge ${status}" style="font-size:10px;padding:1px 5px">${crowd(bus.occ_est_pct)} ${pct(bus.occ_est_pct)}</span>
-          </div>
-          <div style="font-size:10px;color:#64748b;margin-bottom:4px">Route ${escapeHtml(bus.route_id)} · ${fallbackOnboard}/${bus.capacity || 70} onboard</div>
-          <div style="padding:4px 6px;border-radius:5px;background:#f0fdf4;border:1px solid #bbf7d0;font-size:10px;color:#166534">
-            <b>+5m prediction:</b> <span style="font-weight:800">${predPct}</span> <small style="color:#15803d">(${predictedCount})</small>
-          </div>
-        </div>`;
-      state.busPopup.setLngLat([lon, lat]).setHTML(popupHtml);
-      if (!state.busPopup.isOpen()) state.busPopup.addTo(activeMap);
+      if (!silent || state.busPopup.isOpen()) {
+        const popupHtml = `
+          <div style="font-family:'DM Sans',sans-serif;padding:3px 2px;min-width:175px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:3px">
+              <b style="font-size:12px;color:#1e3a5f">${escapeHtml(bus.vehicle_id)}${bus.advisory_extra ? ' <span style=\"color:#7c3aed\">◇ Extra</span>' : ''}</b>
+              <span class="badge ${status}" style="font-size:10px;padding:1px 5px">${crowd(bus.occ_est_pct)} ${pct(bus.occ_est_pct)}</span>
+            </div>
+            <div style="font-size:10px;color:#64748b;margin-bottom:4px">Route ${escapeHtml(bus.route_id)} · ${fallbackOnboard}/${bus.capacity || 70} onboard</div>
+            <div style="padding:4px 6px;border-radius:5px;background:#f0fdf4;border:1px solid #bbf7d0;font-size:10px;color:#166534">
+              <b>+5m prediction:</b> <span style="font-weight:800">${predPct}</span> <small style="color:#15803d">(${predictedCount})</small>
+            </div>
+          </div>`;
+        state.busPopup.setLngLat([lon, lat]).setHTML(popupHtml);
+        if (!state.busPopup.isOpen()) state.busPopup.addTo(activeMap);
+      }
     }
 
     if (!silent && Number.isFinite(lon) && Number.isFinite(lat) && (lon !== 0 || lat !== 0)) {
@@ -1022,10 +1014,12 @@ async function sendCommand(command) {
 }
 
 async function loadAlerts() {
+  const host = $('#admin-alerts');
+  if (!host) return;
   try {
     const result = await api(`/api/alerts?active_only=true&region_id=${encodeURIComponent(state.selectedRegion || state.regionId)}`);
-    $('#alert-count').textContent = `${result.alerts.length} open`;
-    $('#admin-alerts').innerHTML = result.alerts.length ? result.alerts.map((alert) => `<div class="alert-row"><b>${escapeHtml(alert.alert_type)} · route ${escapeHtml(alert.route_id)}</b><small>${escapeHtml(alert.vehicle_id || 'Route')} · ${pct(alert.occ_pct || alert.pred_pct)} · ${new Date(alert.detected_at).toLocaleTimeString()}</small><button class="alert-ack" data-ack-alert="${escapeHtml(alert.event_id)}">Resolve / dismiss</button></div>`).join('') : '<p class="empty-state">No active alerts. Solved alerts are cleared from this view.</p>';
+    if ($('#alert-count')) $('#alert-count').textContent = `${result.alerts.length} open`;
+    host.innerHTML = result.alerts.length ? result.alerts.map((alert) => `<div class="alert-row"><b>${escapeHtml(alert.alert_type)} · route ${escapeHtml(alert.route_id)}</b><small>${escapeHtml(alert.vehicle_id || 'Route')} · ${pct(alert.occ_pct || alert.pred_pct)} · ${new Date(alert.detected_at).toLocaleTimeString()}</small><button class="alert-ack" data-ack-alert="${escapeHtml(alert.event_id)}">Resolve / dismiss</button></div>`).join('') : '<p class="empty-state">No active alerts. Solved alerts are cleared from this view.</p>';
   } catch { /* API may be starting */ }
 }
 
@@ -1327,7 +1321,7 @@ function setupInteractions() {
       }
     } catch (error) { $('#control-feedback').textContent = error.message; }
   });
-  $('#admin-alerts').addEventListener('click', async (event) => {
+  $('#admin-alerts')?.addEventListener('click', async (event) => {
     const button = event.target.closest('[data-ack-alert]');
     if (!button) return;
     button.disabled = true;
