@@ -142,6 +142,27 @@ class BusSimulator:
         self.progress_m = 0.0
         self._seek_next_stop()
 
+    def seed_initial_occupancy(self, demand_profile: str | None = None, *, force: bool = False):
+        """Seed realistic in-transit passenger load so active demos don't start empty at 0%."""
+        if self.advisory_extra:
+            return
+        profile = (demand_profile or self.demand_profile or "normal").lower()
+        progress_ratio = min(1.0, max(0.0, self.progress_m / max(1.0, self.route_length_m)))
+        if profile == "rush":
+            frac = 0.50 + 0.30 * progress_ratio + self.rng.uniform(-0.08, 0.14)
+            frac = max(0.45, min(0.98, frac))
+        elif profile == "moderate":
+            frac = 0.28 + 0.25 * progress_ratio + self.rng.uniform(-0.06, 0.12)
+            frac = max(0.22, min(0.68, frac))
+        else:
+            frac = 0.08 + 0.22 * progress_ratio + self.rng.uniform(-0.04, 0.08)
+            frac = max(0.05, min(0.40, frac))
+        target = int(round(self.capacity * frac))
+        if force and self.ledger.onboard_count > target:
+            self.ledger.apply_flow(0, 0, terminal=True)
+        if self.ledger.onboard_count < target:
+            self.ledger.apply_flow(target - self.ledger.onboard_count, 0)
+
     def tick(self, event_time: datetime, dt_seconds: float = 3.0, produced_ts_ms: int | None = None,
              paused: bool = False) -> BusTick:
         produced_ts_ms = produced_ts_ms or int(datetime.now().timestamp() * 1000)

@@ -77,6 +77,29 @@ class SimulatorRunner:
         self.running = True
         self.force_tick = False
         self.fleet.speedup = self.speedup
+        self.fleet_reset_ms = int(time.time() * 1000)
+        self._ensure_schema()
+
+    def _ensure_schema(self):
+        try:
+            with psycopg.connect(self.database_url) as conn, conn.cursor() as cur:
+                cur.execute("ALTER TABLE simulation_status ADD COLUMN IF NOT EXISTS fleet_reset_ms bigint NOT NULL DEFAULT 0")
+        except Exception:
+            LOG.warning("Could not ensure fleet_reset_ms column on simulation_status")
+
+    def _prune_vehicle_latest(self, *, clear_all: bool = False):
+        try:
+            with psycopg.connect(self.database_url) as conn, conn.cursor() as cur:
+                if clear_all:
+                    cur.execute("DELETE FROM vehicle_latest")
+                else:
+                    active_ids = [bus.vehicle_id for buses in self.fleet._fleet.values() for bus in buses]
+                    if active_ids:
+                        cur.execute("DELETE FROM vehicle_latest WHERE NOT (vehicle_id = ANY(%s))", (active_ids,))
+                    else:
+                        cur.execute("DELETE FROM vehicle_latest")
+        except Exception:
+            LOG.exception("Could not prune stale vehicle_latest rows")
 
     def _send(self, topic: str, key: str, model):
         self.producer.produce(topic, key=key, value=model.model_dump_json().encode("utf-8"))
@@ -107,9 +130,16 @@ class SimulatorRunner:
                 if command.action == "set_speed" and command.speedup is not None:
                     self.speedup = command.speedup
                 status = self.fleet.apply_command(command)
+                if command.action in {"set_fleet", "set_region", "reset"}:
+                    self.fleet_reset_ms = int(time.time() * 1000)
+                    self._prune_vehicle_latest(clear_all=True)
+                elif command.action == "route_demo":
+                    self.fleet_reset_ms = int(time.time() * 1000)
+                    self._prune_vehicle_latest(clear_all=False)
                 self._ack(command, "applied")
                 self._write_status()
-                if command.action in {"set_fleet", "route_demo", "start", "resume", "rush_hour", "normal_hours", "moderate_hours"}:
+                if command.action in {"set_fleet", "set_region", "reset", "route_demo", "start", "resume",
+                                      "rush_hour", "normal_hours", "moderate_hours"}:
                     self.force_tick = True
                 LOG.info("Applied control %s: %s", command.command_id, status)
             except Exception as exc:
@@ -133,7 +163,7 @@ class SimulatorRunner:
                 self.force_tick = False
             now_monotonic = time.monotonic()
             if now_monotonic >= next_tick:
-                produced_ms = int(time.time() * 1000)
+                produced_ms = max(self.fleet_reset_ms, int(time.time() * 1000))
                 ticks = self.fleet.tick(self.event_time, self.beat_seconds, produced_ms)
                 now_utc = datetime.now(timezone.utc)
                 self._update_vehicle_latest(ticks, now_utc)
@@ -177,15 +207,16 @@ class SimulatorRunner:
         with psycopg.connect(self.database_url) as conn, conn.cursor() as cur:
             cur.execute(
                 """INSERT INTO simulation_status(singleton_id,running,paused,rush_hour,demand_profile,region_id,speedup,
-                   total_buses,active_routes,last_heartbeat,updated_at)
-                   VALUES (1,%s,%s,%s,%s,%s,%s,%s,%s,now(),now())
+                   total_buses,active_routes,fleet_reset_ms,last_heartbeat,updated_at)
+                   VALUES (1,%s,%s,%s,%s,%s,%s,%s,%s,%s,now(),now())
                    ON CONFLICT (singleton_id) DO UPDATE SET running=EXCLUDED.running,paused=EXCLUDED.paused,
                    rush_hour=EXCLUDED.rush_hour,demand_profile=EXCLUDED.demand_profile,
                    region_id=EXCLUDED.region_id,speedup=EXCLUDED.speedup,
                    total_buses=EXCLUDED.total_buses,active_routes=EXCLUDED.active_routes,
+                   fleet_reset_ms=GREATEST(simulation_status.fleet_reset_ms, EXCLUDED.fleet_reset_ms),
                    last_heartbeat=EXCLUDED.last_heartbeat,updated_at=EXCLUDED.updated_at""",
                 (status["running"], status["paused"], status["rush_hour"], status["demand_profile"], status["region_id"],
-                 status["speedup"], status["total_buses"], status["active_routes"]),
+                 status["speedup"], status["total_buses"], status["active_routes"], self.fleet_reset_ms),
             )
 
     def _update_vehicle_latest(self, ticks, now_utc):

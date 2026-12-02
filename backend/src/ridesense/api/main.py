@@ -9,9 +9,11 @@ import binascii
 import json
 import os
 import secrets
+import statistics
+import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from pydantic import BaseModel, Field
 
@@ -47,6 +49,7 @@ async def lifespan(app: FastAPI):
                 created_at timestamptz NOT NULL DEFAULT now()
             )"""
         )
+        cur.execute("ALTER TABLE simulation_status ADD COLUMN IF NOT EXISTS fleet_reset_ms bigint NOT NULL DEFAULT 0")
     app.state.kafka = Producer({"bootstrap.servers": os.getenv("KAFKA_BOOTSTRAP", "kafka:9092"),
                                 "client.id": "bus-pulse-api"})
     yield
@@ -418,31 +421,61 @@ def bus_detail(vehicle_id: str):
             (vehicle_id,),
         )
         prediction = cur.fetchone()
+        cur.execute("SELECT demand_profile FROM simulation_status WHERE singleton_id=1")
+        sim_row = cur.fetchone() or {"demand_profile": "normal"}
+        demand_profile = str(sim_row.get("demand_profile") or "normal")
         cur.execute("SELECT occ_est_pct FROM occupancy_state WHERE vehicle_id=%s AND event_ts>now()-interval '20 minutes' ORDER BY event_ts DESC LIMIT 40", (vehicle_id,))
         history = [float(row["occ_est_pct"]) for row in cur.fetchall() if row["occ_est_pct"] is not None]
-    if history:
-        import statistics
-        spread = max(5.0, statistics.pstdev(history) if len(history) > 1 else 8.0)
-        base = float(prediction["pred_pct"]) if prediction else statistics.fmean(history)
+    current_occ = float(vehicle["occ_est_pct"])
+    recent = history[:6]
+    if recent:
+        spread = min(15.0, max(5.0, statistics.pstdev(recent) if len(recent) > 1 else 7.0))
     else:
-        spread, base = 8.0, float(vehicle["occ_est_pct"])
+        spread = 7.0
+
+    pred_stale = prediction is None
+    if prediction is not None:
+        made_at_dt = prediction.get("made_at")
+        event_ts_dt = vehicle.get("event_ts")
+        if isinstance(made_at_dt, datetime) and isinstance(event_ts_dt, datetime):
+            if (event_ts_dt - made_at_dt).total_seconds() > 90:
+                pred_stale = True
+        if demand_profile in {"rush", "moderate"} and abs(current_occ - float(prediction["pred_pct"])) > 22.0:
+            pred_stale = True
+
+    if not pred_stale and prediction is not None:
+        base = float(prediction["pred_pct"])
+    else:
+        slope = (current_occ - recent[-1]) / max(1, len(recent)) if len(recent) > 1 else 0.0
+        if demand_profile == "rush":
+            rush_lift = max(3.0, (92.0 - current_occ) * 0.25) if current_occ < 95.0 else 0.0
+            base = current_occ + rush_lift + max(0.0, slope) * 1.5
+        elif demand_profile == "moderate":
+            mod_lift = max(1.5, (65.0 - current_occ) * 0.15) if current_occ < 70.0 else 0.0
+            base = current_occ + mod_lift + slope * 1.2
+        else:
+            base = current_occ + slope * 1.5
+
     base = max(0.0, min(120.0, base))
     capacity = int(vehicle.get("capacity") or 70)
     low_pct, high_pct = max(0.0, base-spread), min(120.0, base+spread)
+    model_ver = prediction["model_version"] if (prediction and not pred_stale) else "streaming-trend-v1"
     estimate = {"occupancy_pct_low": round(low_pct, 1),
                 "occupancy_pct_high": round(high_pct, 1),
                 "onboard_low": max(0, int(capacity*low_pct/100)),
                 "onboard_high": max(0, int(capacity*high_pct/100)+1),
-                "basis": prediction["model_version"] if prediction else "recent-stream trend baseline",
+                "basis": model_ver,
                 "label": "rough simulated range; not a statistical confidence interval"}
-    if prediction is None:
+    if pred_stale or prediction is None:
         made_at = vehicle.get("updated_at") or vehicle.get("event_ts") or datetime.now(timezone.utc)
         made_at_str = made_at.isoformat() if hasattr(made_at, "isoformat") else str(made_at)
         contributions = {
-            "current_window_pct": float(vehicle["occ_est_pct"]),
+            "current_occupancy_pct": round(current_occ, 1),
         }
-        if history and len(history) > 1:
-            contributions["stream_trend_delta"] = round(history[0] - history[-1], 1)
+        if recent and len(recent) > 1:
+            contributions["recent_trend_delta"] = round(current_occ - recent[-1], 1)
+        if demand_profile in {"rush", "moderate"}:
+            contributions["demand_profile_momentum"] = round(base - current_occ, 1)
         prediction = {
             "made_at": made_at_str,
             "target": "plus_5m",
@@ -832,9 +865,14 @@ def _publish_control(command: ControlCommand):
 
 
 def _clear_live_vehicle_cache():
-    """Drop obsolete latest-position rows before replacing the shared synthetic fleet."""
+    """Drop obsolete latest-position rows and bump fleet_reset_ms before replacing the fleet."""
+    reset_ms = int(time.time() * 1000)
     with app.state.db.connection() as conn, conn.cursor() as cur:
         cur.execute("DELETE FROM vehicle_latest")
+        cur.execute(
+            "UPDATE simulation_status SET fleet_reset_ms=GREATEST(fleet_reset_ms, %s) WHERE singleton_id=1",
+            (reset_ms,),
+        )
 
 
 @app.get("/api/admin/fleet")

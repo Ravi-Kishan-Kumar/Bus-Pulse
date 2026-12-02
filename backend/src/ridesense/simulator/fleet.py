@@ -83,7 +83,7 @@ class FleetManager:
 
     def _new_bus(self, route_id: str, position_index: int, route_count: int,
                  advisory_extra: bool = False, direction_index: int = 0,
-                 start_progress_m: float | None = None):
+                 start_progress_m: float | None = None, seed_occupancy: bool = False):
         route = self._routes[route_id]
         directions = self._route_directions[route_id]
         length = float(directions[0]["length_m"])
@@ -109,6 +109,8 @@ class FleetManager:
             advisory_extra=advisory_extra, demand_profile=self.demand_profile,
             stop_hub_scores=self._hub_scores, direction_index=direction_index,
         )
+        if seed_occupancy and not advisory_extra:
+            bus.seed_initial_occupancy(self.demand_profile)
         return bus
 
     def set_route_bus_counts(self, counts: dict[str, int], advisory_extra_route_id: str | None = None):
@@ -175,6 +177,8 @@ class FleetManager:
         if region_id == self.region_id and set(self._fleet) == region_routes:
             return
         self.region_id = region_id
+        self._fleet = {}
+        self._next_vehicle = 1
         counts = self.recommended_fleet(region_id)
         self.set_route_bus_counts(counts)
 
@@ -230,14 +234,16 @@ class FleetManager:
         for index in range(desired):
             demo_buses.append(self._new_bus(route_id, index, desired,
                                             direction_index=direction_index,
-                                            start_progress_m=start_progress_m))
+                                            start_progress_m=start_progress_m,
+                                            seed_occupancy=True))
         self._fleet[route_id] = demo_buses
         # Ensure non-demo routes have their counts applied
         non_demo = {r: c for r, c in counts.items() if r != route_id}
         for rid, desired_count in non_demo.items():
             existing = self._fleet.get(rid, [])
             if len(existing) < desired_count:
-                extra = [self._new_bus(rid, i, desired_count) for i in range(len(existing), desired_count)]
+                extra = [self._new_bus(rid, i, desired_count, seed_occupancy=True)
+                         for i in range(len(existing), desired_count)]
                 self._fleet[rid] = existing + extra
             elif len(existing) > desired_count:
                 self._fleet[rid] = existing[:desired_count]
@@ -245,6 +251,10 @@ class FleetManager:
             for bus in buses:
                 bus.demand_profile = self.demand_profile
                 bus.region_id = self.region_id
+                if self.demand_profile in {"rush", "moderate"}:
+                    bus.seed_initial_occupancy(self.demand_profile)
+                elif bus.ledger.onboard_count == 0:
+                    bus.seed_initial_occupancy(self.demand_profile)
         self.paused = False
 
     def apply_command(self, command: ControlCommand | dict[str, Any]):
@@ -270,7 +280,7 @@ class FleetManager:
             self.set_route_demo(route_id, bus_count, demand_profile,
                                 direction_index=direction_index, start_progress_m=start_progress_m)
         elif command.action in {"set_region", "start", "resume", "rush_hour", "normal_hours",
-                                "moderate_hours", "reset"} and command.region_id:
+                                "moderate_hours"} and command.region_id:
             self.set_region(command.region_id)
         if command.action == "pause":
             self.paused = True
@@ -278,6 +288,10 @@ class FleetManager:
             if not self._fleet:
                 self.set_region(self.region_id)
             self.paused = False
+            for buses in self._fleet.values():
+                for bus in buses:
+                    if bus.ledger.onboard_count == 0:
+                        bus.seed_initial_occupancy(self.demand_profile)
         elif command.action == "set_speed":
             if command.speedup not in (1, 5):
                 raise ValueError("speedup must be 1 or 5")
@@ -291,16 +305,23 @@ class FleetManager:
             if not self._fleet:
                 self.set_region(self.region_id)
             self.paused = False
+            force_seed = self.demand_profile == "normal"
             for buses in self._fleet.values():
                 for bus in buses:
                     bus.demand_profile = self.demand_profile
+                    bus.seed_initial_occupancy(self.demand_profile, force=force_seed)
         elif command.action == "reset":
-            current = self.recommended_fleet(self.region_id)
+            if command.region_id:
+                if command.region_id not in REGIONS:
+                    raise ValueError(f"unknown simulation region: {command.region_id}")
+                self.region_id = command.region_id
             self._fleet = {}
+            self._next_vehicle = 1
             self.demand_profile = "normal"
-            self.set_route_bus_counts(current)
-            self.paused = True
             self.rush_hour = False
+            self.paused = True
+            current = self.recommended_fleet(self.region_id)
+            self.set_route_bus_counts(current)
         elif command.action == "set_region":
             self.paused = True
         else:

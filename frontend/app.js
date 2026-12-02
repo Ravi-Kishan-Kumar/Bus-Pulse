@@ -265,7 +265,12 @@ function updateBusLayers(buses, snapshot = false) {
   const incoming = buses || [];
   if (snapshot) state.buses = incoming;
   else {
-    const byId = new Map(state.buses.map((bus) => [bus.vehicle_id, bus]));
+    const cutoff = Date.now() - 90000;
+    const byId = new Map();
+    for (const bus of state.buses) {
+      const updated = Date.parse(bus.updated_at || bus.event_ts || '');
+      if (Number.isNaN(updated) || updated >= cutoff) byId.set(bus.vehicle_id, bus);
+    }
     incoming.forEach((bus) => byId.set(bus.vehicle_id, { ...byId.get(bus.vehicle_id), ...bus }));
     state.buses = [...byId.values()];
   }
@@ -994,6 +999,19 @@ async function sendCommand(command) {
   try {
     const result = await api('/api/admin/simulation/command', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(command) });
     $('#control-feedback').textContent = `${result.message} · ${result.command_id.slice(0,8)}`;
+    if (['reset', 'set_region', 'set_fleet'].includes(command.action)) {
+      state.buses = [];
+      renderBusPositionLayers();
+      $('#metric-buses').textContent = '0';
+      if (command.action === 'reset') {
+        state.selectedBusId = null;
+        if (state.busPopup?.isOpen()) state.busPopup.remove();
+        const panel = $('#admin-bus-panel');
+        if (panel) panel.hidden = true;
+        $('#admin-map-container')?.classList.remove('has-bus');
+        state.maps['admin-map']?.resize();
+      }
+    }
     setTimeout(loadHealth, 900);
     setTimeout(() => { if (state.activeView === 'admin') connectVehicleStream(); }, 1300);
     if (state.activeView === 'admin' && ['start', 'reset', 'set_fleet', 'rush_hour', 'normal_hours', 'moderate_hours'].includes(command.action)) {
